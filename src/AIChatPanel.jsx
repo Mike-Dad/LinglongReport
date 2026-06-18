@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { X, Send, BrainCircuit, Sparkles, ChevronRight, Mic, CircleStop, PanelRight, PanelBottom, History, Trash2, MessageSquarePlus, Clock } from 'lucide-react';
-import { DIMENSIONS, METRICS } from './data.js';
 import { renderMarkdown, tryParseAction } from './chatUtils.js';
 import ShareMenu from './ShareMenu.jsx';
 
@@ -28,6 +27,8 @@ const AIChatPanel = ({
   onUpdateColumnOrder,
   onUpdateFilters,
   onSetHasGenerated,
+  onAutoGenerate,
+  onCreateSheet,
 }) => {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
@@ -212,6 +213,202 @@ const AIChatPanel = ({
     } catch {}
   };
 
+  // Markdown-to-HTML renderer for exported reports (lightweight, self-contained)
+  const renderMarkdownToHtml = (text) => {
+    let escaped = text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    const lines = escaped.split('\n');
+    const output = [];
+    let i = 0;
+    const inlineFormat = (s) =>
+      s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+       .replace(/`([^`]+)`/g, '<code>$1</code>');
+    while (i < lines.length) {
+      const trimmed = lines[i].trim();
+      if (trimmed === '') { i++; continue; }
+      // Table
+      if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
+        const rows = [];
+        let j = i;
+        while (j < lines.length && lines[j].trim().startsWith('|') && lines[j].trim().endsWith('|')) { rows.push(lines[j].trim()); j++; }
+        if (rows.length >= 2) {
+          const tokenize = (row) => row.replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+          const headerCells = tokenize(rows[0]);
+          const sepCells = tokenize(rows[1]);
+          if (sepCells.every(c => /^:?-+:?$/.test(c))) {
+            output.push('<table><thead><tr>' + headerCells.map(c => `<th>${inlineFormat(c)}</th>`).join('') + '</tr></thead><tbody>');
+            for (let k = 2; k < rows.length; k++) {
+              const cells = tokenize(rows[k]);
+              if (cells.length === headerCells.length) {
+                output.push('<tr>' + cells.map(c => `<td>${inlineFormat(c)}</td>`).join('') + '</tr>');
+              }
+            }
+            output.push('</tbody></table>');
+            i = j; continue;
+          }
+        }
+      }
+      // Header
+      const hMatch = trimmed.match(/^(#{1,6})\s+(.+)/);
+      if (hMatch) {
+        const lv = hMatch[1].length;
+        output.push(`<h${lv} class="md-heading mt-4 mb-2 text-${{1:'xl',2:'lg',3:'sm',4:'xs',5:'xs',6:'xs'}[lv]} font-bold text-slate-800">${inlineFormat(hMatch[2])}</h${lv}>`);
+        i++; continue;
+      }
+      // Blockquote
+      if (trimmed.startsWith('> ')) {
+        let bq = [];
+        while (i < lines.length && lines[i].trim().startsWith('> ')) { bq.push(lines[i].trim().replace(/^>\s*/, '')); i++; }
+        output.push(`<blockquote class="md-quote">${bq.map(inlineFormat).join('<br>')}</blockquote>`);
+        continue;
+      }
+      // Unordered list
+      if (/^[-*]\s/.test(trimmed)) {
+        let items = [];
+        while (i < lines.length && /^[-*]\s/.test(lines[i].trim())) { items.push(lines[i].trim().replace(/^[-*]\s+/, '')); i++; }
+        output.push(`<ul class="md-list">${items.map(it => `<li class="ml-4">${inlineFormat(it)}</li>`).join('')}</ul>`);
+        continue;
+      }
+      // Ordered list
+      if (/^\d+\.\s/.test(trimmed)) {
+        let items = [];
+        while (i < lines.length && /^\d+\.\s/.test(lines[i].trim())) { items.push(lines[i].trim().replace(/^\d+\.\s+/, '')); i++; }
+        output.push(`<ol class="md-list-ol">${items.map(it => `<li class="ml-4">${inlineFormat(it)}</li>`).join('')}</ol>`);
+        continue;
+      }
+      // Paragraph
+      let pLines = [];
+      while (i < lines.length && lines[i].trim() !== '' &&
+             !lines[i].trim().startsWith('#') &&
+             !lines[i].trim().startsWith('|') &&
+             !lines[i].trim().startsWith('> ') &&
+             !/^[-*_]{3,}$/.test(lines[i].trim()) &&
+             !/^[-*]\s/.test(lines[i].trim()) &&
+             !/^\d+\.\s/.test(lines[i].trim())) {
+        pLines.push(lines[i]); i++;
+      }
+      if (pLines.length > 0) {
+        output.push(`<p class="md-para">${pLines.map(inlineFormat).join('<br>')}</p>`);
+      } else { i++; }
+    }
+    return output.join('\n');
+  };
+
+  const escapeHtml = (str) => {
+    if (!str) return '';
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  };
+
+  const handleTriggerDownload = (params) => {
+    const title = params.title || '玲珑报表';
+    const orientation = params.orientation || 'landscape';
+
+    let aiAnalysis = '';
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role === 'agent' && m.type !== 'action' && m.content && !m.isError) {
+        aiAnalysis = m.content;
+        break;
+      }
+    }
+
+    const headers = columnOrder.map(id => {
+      const item = allItemsMap[id];
+      return item ? item.name : id;
+    });
+
+    const maxRows = 500;
+    const bodyRows = (tableRows || []).slice(0, maxRows).map((row, i) => {
+      const cells = columnOrder.map(colId => {
+        const val = row[colId];
+        if (val == null) return '';
+        const item = allItemsMap[colId];
+        if (item?.unit === '%') return `${Number(val).toFixed(2)}%`;
+        if (typeof val === 'number') return val.toLocaleString('zh-CN', { minimumFractionDigits: 2 });
+        return String(val);
+      });
+      return `<tr>${cells.map(c => `<td>${c}</td>`).join('')}</tr>`;
+    }).join('\n');
+
+    const analysisSection = aiAnalysis ? `
+  <div class="analysis">
+    <h2>AI 数据分析</h2>
+    <div class="analysis-content">${renderMarkdownToHtml(aiAnalysis)}</div>
+  </div>` : '';
+
+    const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>${escapeHtml(title)}</title>
+<style>
+  @page { size: A4 ${orientation}; margin: 12mm; }
+  body { font-family: "Microsoft YaHei", "PingFang SC", -apple-system, sans-serif; color: #1e293b; margin: 0; }
+  h1 { text-align: center; font-size: 18pt; margin: 0 0 4pt 0; }
+  .meta { text-align: center; color: #64748b; font-size: 8pt; margin-bottom: 16pt; }
+  .analysis { background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 14px 18px; margin-bottom: 16pt; }
+  .analysis h2 { font-size: 11pt; color: #166534; margin: 0 0 8px 0; }
+  .analysis-content { font-size: 9pt; color: #374151; line-height: 1.7; }
+  .analysis-content .md-heading { margin-top: 0.5rem; margin-bottom: 0.25rem; }
+  .analysis-content h1 { font-size: 14pt; } .analysis-content h2 { font-size: 12pt; } .analysis-content h3 { font-size: 10pt; }
+  .analysis-content .md-para { margin: 0.25rem 0; line-height: 1.6; }
+  .analysis-content .md-list { margin: 0.25rem 0; padding-left: 1.2rem; }
+  .analysis-content .md-list-ol { margin: 0.25rem 0; padding-left: 1.2rem; }
+  .analysis-content blockquote { margin: 0.25rem 0; padding-left: 0.75rem; border-left: 3px solid #a5b4fc; color: #475569; }
+  .analysis-content code { background: #f1f5f9; padding: 0.1em 0.3em; border-radius: 3px; font-size: 0.9em; }
+  .analysis-content strong { color: #1e293b; }
+  .analysis-content table { margin: 0.5rem 0; border-collapse: collapse; font-size: 9pt; }
+  .analysis-content table th { background: #e2e8f0; padding: 4px 8px; border: 1px solid #cbd5e1; }
+  .analysis-content table td { padding: 3px 8px; border: 1px solid #e2e8f0; }
+  table { width: 100%; border-collapse: collapse; font-size: 8pt; }
+  th { background: #eef2ff; color: #4338ca; font-weight: 700; padding: 6px 8px; border: 1px solid #c7d2fe; text-align: left; white-space: nowrap; }
+  td { padding: 4px 8px; border: 1px solid #e2e8f0; }
+  tr:nth-child(even) td { background: #f8fafc; }
+  .footer { text-align: center; font-size: 7pt; color: #94a3b8; margin-top: 16pt; border-top: 1px solid #e2e8f0; padding-top: 8pt; }
+  @@media print { body { -webkit-print-color-adjust: exact; print-color-adjust: exact; } }
+</style>
+</head>
+<body>
+  <h1>${escapeHtml(title)}</h1>
+  <div class="meta">玲珑报表系统 | 导出时间: ${new Date().toLocaleString('zh-CN')} | 共 ${Math.min((tableRows || []).length, maxRows)} 行</div>
+  ${analysisSection}
+  <table>
+    <thead><tr>${headers.map(h => `<th>${escapeHtml(h)}</th>`).join('')}</tr></thead>
+    <tbody>${bodyRows}</tbody>
+  </table>
+  <div class="footer">由玲珑AI助手生成</div>
+</body>
+</html>`;
+
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${title}.html`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const buildRecommendedName = (params) => {
+    const parts = [];
+    if (params.dims?.length) {
+      const names = params.dims.slice(0, 2).map(id => allItemsMap[id]?.name).filter(Boolean);
+      if (names.length) parts.push(names.join(''));
+    }
+    if (params.mets?.length) {
+      const names = params.mets.slice(0, 2).map(id => allItemsMap[id]?.name).filter(Boolean);
+      if (names.length) parts.push(names.join(''));
+    }
+    if (parts.length === 0) return 'AI报表';
+    let name = parts.join('');
+    if (name.length > 16) name = name.slice(0, 16);
+    return name;
+  };
+
   const applyQueryUpdate = (params) => {
     const nextColumnOrder = [];
     const dimIds = [];
@@ -263,8 +460,12 @@ const AIChatPanel = ({
       });
       onUpdateFilters(newFilters);
     }
-    // Mark data needs regeneration
+    // Mark data needs regeneration, then auto-generate after state flush
     onSetHasGenerated(false);
+    // Defer auto-generation so React batches the state updates first
+    if (onAutoGenerate && (params.dims?.length || params.mets?.length)) {
+      setTimeout(() => onAutoGenerate(), 150);
+    }
   };
 
   const sendMessage = async (text) => {
@@ -278,6 +479,39 @@ const AIChatPanel = ({
     const streamMsgId = Date.now();
     setMessages(prev => [...prev, { role: 'agent', content: '', type: 'text', id: streamMsgId, streaming: true }]);
 
+    // Build data summary for AI context — stats instead of raw rows (handles large datasets)
+    const dataSummary = hasGenerated && tableRows && tableRows.length > 0 ? (() => {
+      const dimIds = selectedDims.map(d => d.id);
+      const metIds = selectedMets.map(m => m.id);
+      const dimStats = {};
+      dimIds.forEach(did => {
+        const vals = tableRows.map(r => r[did]).filter(v => v != null);
+        const unique = new Set(vals);
+        dimStats[did] = {
+          uniqueCount: unique.size,
+          topValues: [...unique].slice(0, 5),
+        };
+      });
+      const metStats = {};
+      metIds.forEach(mid => {
+        const vals = tableRows.map(r => parseFloat(r[mid])).filter(v => !isNaN(v));
+        if (vals.length === 0) return;
+        vals.sort((a, b) => a - b);
+        metStats[mid] = {
+          sum: vals.reduce((s, v) => s + v, 0),
+          avg: vals.reduce((s, v) => s + v, 0) / vals.length,
+          min: vals[0],
+          max: vals[vals.length - 1],
+        };
+      });
+      return {
+        rowCount: tableRows.length,
+        dimStats,
+        metStats,
+        sampleRows: tableRows.slice(0, 3),
+      };
+    })() : null;
+
     const context = {
       scenario,
       dims: selectedDims.map(d => ({ id: d.id, name: d.name, category: d.category })),
@@ -285,7 +519,7 @@ const AIChatPanel = ({
       columnOrder,
       filters,
       hasGenerated,
-      dataPreview: hasGenerated ? tableRows.slice(0, 5) : [],
+      dataSummary,
     };
 
     try {
@@ -318,10 +552,24 @@ const AIChatPanel = ({
             // independent chunks via the message queue, not only on the last event.
             const parsed = tryParseAction(data.text);
             if (parsed?.action === 'update_query') {
-              applyQueryUpdate(parsed.params);
+              // Always create a new sheet for AI-generated reports.
+              // The user can close unwanted tabs; updating in-place is destructive.
+              if (onCreateSheet) {
+                const name = buildRecommendedName(parsed.params);
+                onCreateSheet(parsed.params, name);
+              } else {
+                applyQueryUpdate(parsed.params);
+              }
               setMessages(prev => prev.map(msg =>
                 msg.id === streamMsgId
-                  ? { ...msg, content: parsed.params.explanation || '查询配置已更新', type: 'action', actionParams: parsed.params, streaming: !data.last }
+                  ? { ...msg, content: parsed.explanation || parsed.params?.explanation || '查询配置已更新', type: 'action', actionParams: parsed.params, streaming: !data.last }
+                  : msg
+              ));
+            } else if (parsed?.action === 'trigger_download') {
+              handleTriggerDownload(parsed.params);
+              setMessages(prev => prev.map(msg =>
+                msg.id === streamMsgId
+                  ? { ...msg, content: parsed.explanation || parsed.params?.explanation || '已开始下载报表', type: 'action', actionParams: parsed.params, streaming: !data.last }
                   : msg
               ));
             } else {
@@ -498,7 +746,7 @@ const AIChatPanel = ({
             if (msg.role === 'user') {
               return (
                 <div key={idx} className="flex justify-end">
-                  <div className="max-w-[85%] bg-indigo-600 text-white px-4 py-2.5 rounded-2xl rounded-tr-none text-sm leading-relaxed shadow-sm">
+                  <div className="max-w-[85%] bg-indigo-600 text-white px-4 py-2.5 rounded-2xl rounded-tr-none text-sm leading-relaxed shadow-sm select-text">
                     {msg.content}
                   </div>
                 </div>
@@ -511,9 +759,9 @@ const AIChatPanel = ({
                   <div className="w-8 h-8 rounded-xl bg-emerald-100 flex items-center justify-center shrink-0 mt-0.5">
                     <Sparkles className="w-4 h-4 text-emerald-600" />
                   </div>
-                  <div className="max-w-[85%] bg-white border border-emerald-200 rounded-2xl rounded-tl-none px-4 py-3 shadow-sm">
+                  <div className="max-w-[85%] bg-white border border-emerald-200 rounded-2xl rounded-tl-none px-4 py-3 shadow-sm select-text">
                     <div className="text-[10px] font-black text-emerald-600 uppercase tracking-wider mb-1">查询配置已更新</div>
-                    <p className="text-sm text-slate-600 leading-relaxed">{msg.content}</p>
+                    <p className="text-sm text-slate-600 leading-relaxed select-text">{msg.content}</p>
                     {msg.actionParams && (
                       <div className="mt-2 flex flex-wrap gap-1">
                         {msg.actionParams.dims && msg.actionParams.dims.map(id => {
@@ -545,13 +793,13 @@ const AIChatPanel = ({
                 <div className="w-8 h-8 rounded-xl bg-indigo-100 flex items-center justify-center shrink-0 mt-0.5">
                   <BrainCircuit className="w-4 h-4 text-indigo-500" />
                 </div>
-                <div className={`flex-1 rounded-2xl rounded-tl-none px-4 py-3 text-sm leading-relaxed shadow-sm ${
+                <div className={`flex-1 rounded-2xl rounded-tl-none px-4 py-3 text-sm leading-relaxed shadow-sm select-text ${
                   msg.isError
                     ? 'bg-red-50 border border-red-200 text-red-700'
                     : 'bg-white border border-slate-200 text-slate-600'
                 }`}>
                   <div
-                    className={msg.isError ? '' : 'prose-slate'}
+                    className={msg.isError ? '' : 'prose-slate select-text'}
                     ref={msg.isError ? undefined : (el) => { contentRefs.current[idx] = el; }}
                     dangerouslySetInnerHTML={msg.isError ? undefined : { __html: renderMarkdown(msg.content) }}
                   >
