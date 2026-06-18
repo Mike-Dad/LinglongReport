@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import {
   BarChart, Bar, LineChart, Line, PieChart as RePieChart, Pie,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, Cell
@@ -30,7 +30,7 @@ const EmptyState = ({ icon: Icon, text }) => (
 );
 
 const ChartView = ({ chartType, data, xKey, yKeys, hasGenerated, height = 400 }) => {
-  if (!hasGenerated || data.length === 0) {
+  if (!hasGenerated || !data || data.length === 0) {
     return <EmptyState icon={BarChart3} text="请先点击「执行查询」生成数据" />;
   }
 
@@ -44,6 +44,24 @@ const ChartView = ({ chartType, data, xKey, yKeys, hasGenerated, height = 400 })
 
   const xItem = xKey;
   const pieNote = chartType === 'pie' && yKeys.length > 1;
+
+  // Aggregate data: group by xKey, sum yKeys (handles multi-dim queries)
+  const aggregatedData = useMemo(() => {
+    const map = {};
+    const ykIds = yKeys.map(yk => typeof yk === 'string' ? yk : yk.id);
+    (data || []).forEach(row => {
+      const key = String(row[xKey] ?? '');
+      if (!map[key]) {
+        map[key] = { [xKey]: row[xKey] };
+        ykIds.forEach(id => { map[key][id] = 0; });
+      }
+      ykIds.forEach(id => {
+        const v = parseFloat(row[id]);
+        if (!isNaN(v)) map[key][id] += v;
+      });
+    });
+    return Object.values(map);
+  }, [data, xKey, yKeys]);
 
   const commonAxisProps = {
     axisLine: { stroke: '#cbd5e1', strokeWidth: 1 },
@@ -76,7 +94,7 @@ const ChartView = ({ chartType, data, xKey, yKeys, hasGenerated, height = 400 })
           <ResponsiveContainer width="100%" height={height}>
             <RePieChart>
               <Pie
-                data={data}
+                data={aggregatedData}
                 nameKey={xKey}
                 dataKey={met.id}
                 name={met.name}
@@ -104,7 +122,7 @@ const ChartView = ({ chartType, data, xKey, yKeys, hasGenerated, height = 400 })
     <div className="flex-1 overflow-hidden">
       <ResponsiveContainer width="100%" height={height}>
         {chartType === 'line' ? (
-          <LineChart data={data} margin={{ top: 20, right: 30, left: 20, bottom: 20 }}>
+          <LineChart data={aggregatedData} margin={{ top: 20, right: 30, left: 20, bottom: 20 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
             <XAxis dataKey={xItem} {...commonAxisProps} />
             <YAxis {...commonAxisProps} />
@@ -124,7 +142,7 @@ const ChartView = ({ chartType, data, xKey, yKeys, hasGenerated, height = 400 })
             ))}
           </LineChart>
         ) : (
-          <BarChart data={data} margin={{ top: 20, right: 30, left: 20, bottom: 20 }}>
+          <BarChart data={aggregatedData} margin={{ top: 20, right: 30, left: 20, bottom: 20 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
             <XAxis dataKey={xItem} {...commonAxisProps} />
             <YAxis {...commonAxisProps} />

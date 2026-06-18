@@ -7,11 +7,13 @@ import {
   ArrowUpDown, ArrowUp, ArrowDown, GripVertical, Gem, BrainCircuit,
   Table2, BarChart3, Settings2, Star
 } from 'lucide-react';
-import { DIMENSIONS, METRICS, SCENARIOS, DIM_DICT } from './data.js';
+import { SCENARIOS } from './data.js';
 import AIChatPanel from './AIChatPanel.jsx';
 import ChartView from './ChartView.jsx';
 import ChartSettings from './ChartSettings.jsx';
 import SheetTabs from './SheetTabs.jsx';
+import DataSourceSettings from './DataSourceSettings.jsx';
+import { api } from './api.js';
 
 const SHEETS_KEY = 'linglong_sheets';
 
@@ -91,6 +93,15 @@ const App = () => {
   const [collapsedDimensions, setCollapsedDimensions] = useState(false);
   const [collapsedMetrics, setCollapsedMetrics] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [showDataSourceSettings, setShowDataSourceSettings] = useState(false);
+  const [useRealData, setUseRealData] = useState(false);
+  const [activeReportTypeId, setActiveReportTypeId] = useState(null); // from config
+  const [dataSourceReportTypes, setDataSourceReportTypes] = useState([]); // available report types for active DS
+  const [selectedReportTypeId, setSelectedReportTypeId] = useState(null); // user's pick in sidebar
+  const [dynamicDims, setDynamicDims] = useState(null);
+  const [dynamicMets, setDynamicMets] = useState(null);
+  const [liveTableRows, setLiveTableRows] = useState(null);
+  const [liveColumns, setLiveColumns] = useState(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [draggingCol, setDraggingCol] = useState(null);
   const [showSaveReportModal, setShowSaveReportModal] = useState(false);
@@ -150,17 +161,124 @@ const App = () => {
 
   // --- 筛选状态 ---
   const [filterModalItem, setFilterModalItem] = useState(null);
+  const [dimFilterValues, setDimFilterValues] = useState({}); // {dim_id: [values]} — dynamic values from API
+  const [loadingDimValues, setLoadingDimValues] = useState(false);
   
   const [tempRule, setTempRule] = useState('in');
   const [tempText, setTempText] = useState('');
   const [tempValues, setTempValues] = useState([]);
   const [tempSearch, setTempSearch] = useState('');
 
+  // Config refresh counter — incremented when settings modal closes
+  const [configRefreshKey, setConfigRefreshKey] = useState(0);
+
+  // Check data source configuration on mount and when settings modal closes
+  useEffect(() => {
+    let cancelled = false;
+
+    api.getConfig().then(config => {
+      if (cancelled) return;
+
+      const dsIdConfig = (config.configs || []).find(c => c.key === 'active_datasource_id');
+      const dsId = dsIdConfig?.value ? parseInt(dsIdConfig.value) : null;
+      const rtIdConfig = (config.configs || []).find(c => c.key === 'active_report_type_id');
+      const savedRtId = rtIdConfig?.value ? parseInt(rtIdConfig.value) : null;
+
+      if (dsId) {
+        setUseRealData(true);
+        setActiveReportTypeId(savedRtId);
+
+        api.listReportTypes(dsId).then(rts => {
+          if (cancelled) return;
+          setDataSourceReportTypes(rts);
+          const pickId = savedRtId || (rts.length > 0 ? rts[0].id : null);
+          if (pickId) {
+            setSelectedReportTypeId(pickId);
+            setActiveReportTypeId(pickId);
+            Promise.all([
+              api.getDimensions(pickId),
+              api.getMetrics(pickId),
+            ]).then(([dims, mets]) => {
+              if (!cancelled) {
+                setDynamicDims(dims);
+                setDynamicMets(mets);
+              }
+            }).catch(() => {});
+          }
+        }).catch(() => {});
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [configRefreshKey]);  // re-run when settings modal closes
+
+  // When user switches report type in sidebar, fetch its dims/mets
+  const handleSelectReportType = useCallback((rtId) => {
+    if (!rtId) return;
+    setSelectedReportTypeId(rtId);
+    setActiveReportTypeId(rtId);
+    // Also persist to config
+    api.updateConfig({ active_report_type_id: String(rtId) }).catch(() => {});
+    // Clear stale data
+    setLiveTableRows(null);
+    setLiveColumns(null);
+    // Fetch dimensions & metrics for this report type
+    Promise.all([
+      api.getDimensions(rtId),
+      api.getMetrics(rtId),
+    ]).then(([dims, mets]) => {
+      setDynamicDims(dims);
+      setDynamicMets(mets);
+    }).catch(() => {});
+  }, []);
+
   const allItemsMap = useMemo(() => {
     const map = {};
-    [...DIMENSIONS, ...METRICS].forEach(item => map[item.id] = item);
+    [...(dynamicDims || []), ...(dynamicMets || [])].forEach(item => map[item.id] = item);
     return map;
-  }, []);
+  }, [dynamicDims, dynamicMets]);
+
+  // When dynamic dims/mets change, clean up stale selected items in each sheet
+  useEffect(() => {
+    if (!useRealData) return;
+    const dimIds = new Set((dynamicDims || []).map(d => d.id));
+    const metIds = new Set((dynamicMets || []).map(m => m.id));
+    setSheets(prev => prev.map(s => ({
+      ...s,
+      selectedDims: s.selectedDims.filter(d => dimIds.has(d.id)),
+      selectedMets: s.selectedMets.filter(m => metIds.has(m.id)),
+      columnOrder: s.columnOrder.filter(id => dimIds.has(id) || metIds.has(id)),
+    })));
+  }, [dynamicDims, dynamicMets, useRealData]);
+
+  // Track which dims' filter values have been fetched (avoids dep loop)
+  const dimValuesFetchedRef = useRef({});
+
+  // When filter modal opens with a dynamic dim, fetch its values from API
+  useEffect(() => {
+    if (!useRealData || !filterModalItem) {
+      setLoadingDimValues(false);
+      return;
+    }
+    const dimId = filterModalItem.id;
+    if (dimValuesFetchedRef.current[dimId]) return; // already fetched
+    dimValuesFetchedRef.current[dimId] = true;
+    let cancelled = false;
+    setLoadingDimValues(true);
+    api.getDimValues(dimId, activeReportTypeId)
+      .then(vals => {
+        if (!cancelled && Array.isArray(vals) && vals.length > 0) {
+          setDimFilterValues(prev => ({ ...prev, [dimId]: vals }));
+        }
+      })
+      .catch(() => {
+        dimValuesFetchedRef.current[dimId] = false; // allow retry
+      })
+      .finally(() => { if (!cancelled) setLoadingDimValues(false); });
+    return () => {
+      cancelled = true;
+      dimValuesFetchedRef.current[dimId] = false; // allow StrictMode remount to re-fetch
+    };
+  }, [filterModalItem, useRealData]);
 
   // Auto-initialize chart axes when selectedDims/selectedMets change
   useEffect(() => {
@@ -363,7 +481,7 @@ const App = () => {
       let nextList = [...list, item];
       let nextColumnOrder;
       if (isDateGroup) {
-        nextColumnOrder = [item.id, ...s.columnOrder];
+        nextColumnOrder = [item.id, ...s.columnOrder.filter(id => id !== item.id)];
       } else if (isDim) {
         const lastDimIdx = [...s.columnOrder].reduce((last, id, idx) => id.startsWith('d') ? idx : last, -1);
         nextColumnOrder = [...s.columnOrder];
@@ -373,142 +491,200 @@ const App = () => {
       }
 
       if (isDateGroup) {
+        // Only one date granularity at a time — remove all other date dims
+        const dateDimIds = new Set((dynamicDims || []).filter(d => d.category === '日期信息').map(d => d.id));
         nextList = nextList.filter(i => i.id === item.id || i.category !== '日期信息');
-        nextColumnOrder = nextColumnOrder.filter(id => id === item.id || !['d1', 'd2', 'd3'].includes(id));
+        nextColumnOrder = nextColumnOrder.filter(id => id === item.id || !dateDimIds.has(id));
       }
 
       return { ...s, [key]: nextList, columnOrder: nextColumnOrder, hasGenerated: false };
     });
   };
 
-  const handleGenerate = () => {
+  const handleGenerate = async () => {
     if (selectedDims.length === 0 && selectedMets.length === 0) return;
     setIsGenerating(true);
     const targetSheet = activeSheetIndex;
+
+    if (useRealData) {
+      // Query real data source via API
+      try {
+        const result = await api.executeQuery({
+          report_type_id: activeReportTypeId,
+          dims: selectedDims.map(d => d.id),
+          mets: selectedMets.map(m => m.id),
+          scenario,
+          filters: Object.fromEntries(
+            Object.entries(filters).map(([k, v]) => [k, { rule: v.rule || 'in', values: v.values || [] }])
+          ),
+          date_start: dateStart,
+          date_end: dateEnd,
+          compare_date_start: compareDateStart,
+          compare_date_end: compareDateEnd,
+        });
+        setLiveTableRows(result.rows || []);
+        setLiveColumns(result.columns || []);
+      } catch (e) {
+        console.error('Query failed:', e);
+        setLiveTableRows([]);
+        setLiveColumns([]);
+      }
+    }
+
     setTimeout(() => {
       setIsGenerating(false);
       setSheets(prev => prev.map((s, i) => i === targetSheet ? { ...s, hasGenerated: true } : s));
     }, 800);
   };
 
-  const dimGroups = useMemo(() => {
-    const groups = {};
-    DIMENSIONS.forEach(d => {
-      if (!groups[d.category]) groups[d.category] = [];
-      groups[d.category].push(d);
-    });
-    return groups;
-  }, []);
+  // Auto-generate after AI configures — skips the dims/mets check
+  const handleAutoGenerate = useCallback(() => {
+    setIsGenerating(true);
+    const targetSheet = activeSheetIndex;
+    setTimeout(() => {
+      setIsGenerating(false);
+      setSheets(prev => prev.map((s, i) => {
+        if (i !== targetSheet) return s;
+        if (s.selectedDims.length === 0 && s.selectedMets.length === 0) return s;
+        return { ...s, hasGenerated: true };
+      }));
+    }, 800);
+  }, [activeSheetIndex]);
 
-  const metGroups = useMemo(() => {
-    const groups = {};
-    METRICS.forEach(m => {
-      if (!groups[m.category]) groups[m.category] = [];
-      groups[m.category].push(m);
-    });
-    return groups;
-  }, []);
+  // AI creates a new report → auto-open a new tab with recommended name
+  const handleAICreateSheet = useCallback((params, recommendedName) => {
+    const today = new Date();
+    const newId = `sheet-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-  const ROW_COUNT = 20;
-  const tableRows = useMemo(() => {
-    if (!hasGenerated) return [];
-    // Find the active date dimension (d1=按日, d2=按周, d3=按月)
-    const dateDim = selectedDims.find(d => d.id === 'd1' || d.id === 'd2' || d.id === 'd3');
-    const rows = [...Array(ROW_COUNT)].map((_, i) => {
-      const row = {};
-      selectedDims.forEach(d => {
-        const values = DIM_DICT[d.name] || [];
-        row[d.id] = values[i % values.length] || d.name;
-      });
+    const dimItems = (params.dims || []).map(id => allItemsMap[id]).filter(Boolean);
+    const metItems = (params.mets || []).map(id => allItemsMap[id]).filter(Boolean);
 
-      // Generate realistic metrics with business-logic relationships
-      const sales = Math.round((Math.random() * 45000 + 5000) * 100) / 100;       // m1 销售额 5000~50000
-      const marginRate = Math.random() * 0.3 + 0.15;                                // 毛利率 15%~45%
-      const grossProfit = Math.round(sales * marginRate * 100) / 100;               // m2 毛利额 < 销售额
-      const psdDiv = Math.random() * 4 + 1;                                        // 分摊系数
-      const selRate = Math.round((Math.random() * 60 + 35) * 100) / 100;           // m5/m6 动销率 35%~95%
-      const turnoverDays = Math.round((Math.random() * 75 + 15) * 100) / 100;      // m7 周转天数 15~90
-      const invAmtStart = Math.round((Math.random() * 200000 + 20000) * 100) / 100; // m8 库存金额(期初)
-      const invAmtEnd = Math.round(invAmtStart * (Math.random() * 0.4 + 0.7) * 100) / 100;  // m9 库存金额(期末)
-      const invQtyStart = Math.round((Math.random() * 5000 + 200) * 100) / 100;   // m10 库存数量(期初)
-      const invQtyEnd = Math.round(invQtyStart * (Math.random() * 0.4 + 0.7) * 100) / 100;  // m11 库存数量(期末)
-      const orderQty = Math.round((Math.random() * 2000 + 100) * 100) / 100;       // m14 订货数量
-
-      const values = {
-        m1: sales,
-        m2: grossProfit,
-        m3: Math.round(sales / psdDiv * 100) / 100,
-        m4: Math.round(marginRate * 100 * 100) / 100,
-        m5: selRate,
-        m6: selRate,
-        m7: turnoverDays,
-        m8: invAmtStart,
-        m9: invAmtEnd,
-        m10: invQtyStart,
-        m11: invQtyEnd,
-        m12: Math.round((invQtyStart + invQtyEnd) / 2 * 100) / 100,
-        m13: Math.round((invAmtStart + invAmtEnd) / 2 * 100) / 100,
-        m14: orderQty,
-        m15: Math.round(orderQty / psdDiv * 100) / 100,
-      };
-      selectedMets.forEach(m => {
-        if (values[m.id] !== undefined) row[m.id] = values[m.id];
-      });
-      return row;
-    });
-
-    // Filter by date range if a date dimension is selected
-    if (dateDim && dateStart && dateEnd) {
-      return rows.filter(row => {
-        const val = row[dateDim.id];
-        if (!val) return true;
-        if (dateDim.id === 'd1') {
-          // 按日: YYYYMMDD -> compare with YYYY-MM-DD
-          const d = val.slice(0, 4) + '-' + val.slice(4, 6) + '-' + val.slice(6, 8);
-          return d >= dateStart && d <= dateEnd;
-        }
-        if (dateDim.id === 'd3') {
-          // 按月: YYYYMM -> compare YYYY-MM
-          const m = val.slice(0, 4) + '-' + val.slice(4, 6);
-          const ms = dateStart.slice(0, 7);
-          const me = dateEnd.slice(0, 7);
-          return m >= ms && m <= me;
-        }
-        // d2 (按周): skip filtering, week format doesn't map cleanly
-        return true;
+    // Build filter state from params
+    const newFilters = {};
+    if (params.filters) {
+      Object.entries(params.filters).forEach(([id, rule]) => {
+        newFilters[id] = {
+          rule: rule.rule || 'in',
+          values: rule.values || [],
+          text: rule.text || (rule.values || []).join(', '),
+        };
       });
     }
 
-    return rows;
-  }, [hasGenerated, selectedDims, selectedMets, dateStart, dateEnd]);
+    const newSheet = {
+      id: newId,
+      name: recommendedName || 'AI报表',
+      scenario: params.scenario || 'query',
+      selectedDims: dimItems,
+      selectedMets: metItems,
+      columnOrder: [...dimItems.map(d => d.id), ...metItems.map(m => m.id)],
+      filters: newFilters,
+      dateStart: `${today.getFullYear()}-01-01`,
+      dateEnd: `${today.getFullYear()}-01-31`,
+      compareDateStart: '',
+      compareDateEnd: '',
+      sortConfig: {},
+      showTotals: false,
+      viewMode: 'table',
+      chartType: 'bar',
+      chartXAxis: null,
+      chartYMets: [],
+      hasGenerated: false,
+    };
 
+    const targetIndex = sheets.length;
+    setSheets(prev => [...prev, newSheet]);
+    setActiveSheetIndex(targetIndex);
+
+    // Auto-generate data on the new sheet after state flush
+    setIsGenerating(true);
+    setTimeout(() => {
+      setIsGenerating(false);
+      setSheets(prev => prev.map((s, i) =>
+        i === targetIndex ? { ...s, hasGenerated: true } : s
+      ));
+    }, 800);
+  }, [sheets, allItemsMap]);
+
+  const dimGroups = useMemo(() => {
+    if (!dynamicDims) return {};
+    const groups = {};
+    dynamicDims.forEach(d => {
+      const cat = d.category || '其他维度';
+      if (!groups[cat]) groups[cat] = [];
+      groups[cat].push(d);
+    });
+    const sorted = {};
+    const entries = Object.entries(groups);
+    const topOrder = ['日期信息'];
+    const bottomOrder = ['其他维度'];
+    entries.sort(([a], [b]) => {
+      const aTop = topOrder.indexOf(a), bTop = topOrder.indexOf(b);
+      if (aTop !== -1 || bTop !== -1) return aTop === -1 ? 1 : bTop === -1 ? -1 : aTop - bTop;
+      const aBot = bottomOrder.indexOf(a), bBot = bottomOrder.indexOf(b);
+      if (aBot !== -1 || bBot !== -1) return aBot === -1 ? -1 : bBot === -1 ? 1 : 0;
+      return 0;
+    });
+    for (const [k, v] of entries) sorted[k] = v;
+    return sorted;
+  }, [dynamicDims]);
+
+  const metGroups = useMemo(() => {
+    if (!dynamicMets) return {};
+    const groups = {};
+    dynamicMets.forEach(m => {
+      const cat = m.category || '其他指标';
+      if (!groups[cat]) groups[cat] = [];
+      groups[cat].push(m);
+    });
+    return groups;
+  }, [dynamicMets]);
+
+  const rows = liveTableRows || [];
   const metricTotals = useMemo(() => {
     const totals = {};
+    if (!rows.length) return totals;
     selectedMets.forEach(m => {
-      totals[m.id] = tableRows.reduce((sum, r) => sum + (r[m.id] || 0), 0);
+      totals[m.id] = rows.reduce((sum, r) => sum + (r[m.id] || 0), 0);
     });
-    // 毛利率合计 = 毛利额合计 / 销售额合计 × 100
     if (totals.m4 !== undefined && totals.m2 !== undefined && totals.m1 && totals.m1 !== 0) {
       totals.m4 = Math.round(totals.m2 / totals.m1 * 100 * 100) / 100;
     }
-    // 动销率合计 = 各行平均值
     if (totals.m5 !== undefined) {
-      totals.m5 = Math.round(totals.m5 / tableRows.length * 100) / 100;
+      totals.m5 = Math.round(totals.m5 / rows.length * 100) / 100;
     }
     if (totals.m6 !== undefined) {
-      totals.m6 = Math.round(totals.m6 / tableRows.length * 100) / 100;
+      totals.m6 = Math.round(totals.m6 / rows.length * 100) / 100;
     }
     return totals;
-  }, [tableRows, selectedMets]);
+  }, [liveTableRows, selectedMets]);
 
-  const firstDimIndex = columns.findIndex(col => col.id.startsWith('d'));
+  const firstDimIndex = columns.findIndex(col => col.id && col.id.startsWith('d'));
 
   return (
     <div className="flex flex-col h-screen w-full bg-[#f8fafc] text-slate-800 select-none font-sans overflow-hidden">
 
       {/* 顶部导航栏 */}
       <header className="shrink-0 bg-white border-b border-slate-200 px-6 py-3 flex items-center justify-between shadow-sm z-30">
-        <h1 className="text-lg font-black text-slate-800 tracking-tight flex items-center gap-2"><Gem className="w-5 h-5 text-indigo-500" />玲珑有数</h1>
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2">
+            <h1 className="text-lg font-black text-slate-800 tracking-tight flex items-center gap-2"><Gem className="w-5 h-5 text-indigo-500" />玲珑有数</h1>
+            {useRealData ? (
+              <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-bold flex items-center gap-1">
+                <Database size={10} /> 实时
+              </span>
+            ) : (
+              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 text-[10px] font-bold">模拟</span>
+            )}
+          </div>
+          <button
+            onClick={() => setShowDataSourceSettings(true)}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors"
+            title="数据源设置"
+          >
+            <Settings2 className="w-4 h-4" />
+          </button>
+        </div>
         <div className="flex items-center gap-3">
           <button
             disabled={!hasGenerated}
@@ -570,27 +746,58 @@ const App = () => {
         <aside className={`bg-white border-r border-slate-200 flex flex-col z-20 transition-all duration-300 ease-in-out ${sidebarCollapsed ? 'w-15' : 'w-85'}`}>
           <div className="mx-4 mt-4 mb-2 rounded-[1.5rem] bg-white border border-slate-200 px-4 py-3 shadow-sm flex items-center justify-between">
             {!sidebarCollapsed && (
-              <div className="flex items-center gap-2">
-                <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">报表类型</span>
-                <select
-                  value={scenario}
-                  onChange={(e) => updateActiveSheet(s => ({...s, scenario: e.target.value}))}
-                  className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
-                >
-                  {SCENARIOS.map(s => (
-                    <option key={s.id} value={s.id}>{s.name}</option>
-                  ))}
-                </select>
-              </div>
+              useRealData && dataSourceReportTypes.length > 0 ? (
+                /* Live mode: report types in the main dropdown, scenario as a secondary pill */
+                <div className="flex flex-col gap-1.5 flex-1 min-w-0">
+                  <span className="text-[9px] font-black text-slate-400 uppercase tracking-widest">报表类型</span>
+                  <select
+                    value={selectedReportTypeId || ''}
+                    onChange={(e) => handleSelectReportType(e.target.value ? parseInt(e.target.value) : null)}
+                    className="w-full px-3 py-1.5 bg-indigo-50 border border-indigo-200 rounded-lg text-xs font-bold text-indigo-700 focus:ring-2 focus:ring-indigo-300 outline-none"
+                  >
+                    {dataSourceReportTypes.map(rt => (
+                      <option key={rt.id} value={rt.id}>{rt.name}</option>
+                    ))}
+                  </select>
+                  <div className="flex gap-1">
+                    {SCENARIOS.map(s => (
+                      <button
+                        key={s.id}
+                        onClick={() => updateActiveSheet(sh => ({...sh, scenario: s.id}))}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition-colors ${
+                          scenario === s.id
+                            ? 'bg-slate-200 text-slate-700'
+                            : 'text-slate-400 hover:text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >{s.name}</button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                /* Mock mode: scenarios only */
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">报表类型</span>
+                  <select
+                    value={scenario}
+                    onChange={(e) => updateActiveSheet(s => ({...s, scenario: e.target.value}))}
+                    className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
+                  >
+                    {SCENARIOS.map(s => (
+                      <option key={s.id} value={s.id}>{s.name}</option>
+                    ))}
+                  </select>
+                </div>
+              )
             )}
             <button
               onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-              className="w-8 h-8 flex items-center justify-center hover:bg-slate-100 rounded-xl text-slate-500 transition-colors"
+              className="w-8 h-8 flex items-center justify-center hover:bg-slate-100 rounded-xl text-slate-500 transition-colors shrink-0"
               title={sidebarCollapsed ? "展开配置栏" : "收起配置栏"}
             >
               {sidebarCollapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
             </button>
           </div>
+
           {/* 搜索框 — 固定不动 */}
           <div className={`px-3 py-2.5 border-b border-slate-100 ${sidebarCollapsed ? 'hidden' : ''}`}>
             <div className="relative">
@@ -828,7 +1035,7 @@ const App = () => {
                     Object.entries(filters).map(([id, filter]) => {
                       const item = allItemsMap[id];
                       if (!item) return null;
-                      const isDim = DIMENSIONS.find(d => d.id === id);
+                      const isDim = (dynamicDims || []).some(d => d.id === id);
                       return (
                         <div key={id} className={`flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg border text-[11px] font-bold transition-all ${isDim ? 'bg-indigo-50 border-indigo-100 text-indigo-700' : 'bg-orange-50 border-orange-100 text-orange-700'}`}>
                           <span>{item.name}:</span>
@@ -892,7 +1099,7 @@ const App = () => {
                     <div className="flex-1 overflow-y-auto p-6 custom-scrollbar">
                       <ChartView
                         chartType={chartType}
-                        data={tableRows}
+                        data={liveTableRows}
                         xKey={chartXAxis}
                         yKeys={chartYMets.map(id => {
                           const met = allItemsMap[id];
@@ -940,13 +1147,13 @@ const App = () => {
                       </thead>
                       {hasGenerated && (
                         <tbody className="divide-y divide-slate-200">
-                          {tableRows.map((row, i) => (
+                          {(liveTableRows || []).map((row, i) => (
                             <tr key={i} className="hover:bg-indigo-50/30 transition-colors group">
                               <td className="px-2 py-2 text-center text-[10px] text-slate-400 leading-tight whitespace-nowrap w-[44px] border border-slate-200 bg-slate-50/60 select-none">{i + 1}</td>
                               {columns.map(col => (
                                 col.id.startsWith('d') ? (
                                   <td key={col.id} className="px-3 py-2 text-[11px] font-medium text-slate-600 leading-tight whitespace-nowrap w-[105px] border border-slate-200">
-                                    {row[col.id] != null ? row[col.id] : DIM_DICT[col.name] ? DIM_DICT[col.name][i % DIM_DICT[col.name].length] : `数据项-${i+1}`}
+                                    {row[col.id] != null ? String(row[col.id]) : '-'}
                                   </td>
                                 ) : (
                                   <td key={col.id} className="px-3 py-2 text-[11px] font-mono text-slate-500 text-right leading-tight whitespace-nowrap w-[105px] border border-slate-200">
@@ -972,7 +1179,7 @@ const App = () => {
                                       <span className="flex items-center gap-1.5">
                                         <Database className="w-3 h-3 text-slate-400" />
                                         总记录数
-                                        {hasGenerated && <span className="font-black text-indigo-600 ml-1">{tableRows.length.toLocaleString('zh-CN')}</span>}
+                                        {hasGenerated && <span className="font-black text-indigo-600 ml-1">{liveTableRows.length.toLocaleString('zh-CN')}</span>}
                                       </span>
                                     ) : ''}
                                   </td>
@@ -985,7 +1192,7 @@ const App = () => {
                                     <span className="flex items-center gap-1.5">
                                       <Database className="w-3 h-3 text-slate-400" />
                                       总记录数
-                                      {hasGenerated && <span className="font-black text-indigo-600 ml-1">{tableRows.length.toLocaleString('zh-CN')}</span>}
+                                      {hasGenerated && <span className="font-black text-indigo-600 ml-1">{liveTableRows.length.toLocaleString('zh-CN')}</span>}
                                     </span>
                                   </td>
                                 );
@@ -994,7 +1201,7 @@ const App = () => {
                               return (
                                 <td key={col.id} className="px-4 py-1.5 text-[11px] font-bold text-right leading-tight whitespace-nowrap border border-slate-200">
                                   {hasGenerated
-                                    ? <span className="font-mono text-indigo-700">{allItemsMap[col.id]?.unit === '%' ? `${metricTotals[col.id].toFixed(1)}%` : metricTotals[col.id].toLocaleString('zh-CN', {minimumFractionDigits: 1})}</span>
+                                    ? <span className="font-mono text-indigo-700">{allItemsMap[col.id]?.unit === '%' ? `${(metricTotals[col.id] || 0).toFixed(1)}%` : (metricTotals[col.id] || 0).toLocaleString('zh-CN', {minimumFractionDigits: 1})}</span>
                                     : <span className="text-slate-400">合计值</span>
                                   }
                                 </td>
@@ -1104,7 +1311,20 @@ const App = () => {
                   <input type="text" value={tempSearch} onChange={e => setTempSearch(e.target.value)} placeholder="检索字典项..." className="w-full pl-10 pr-4 py-3 bg-white border border-slate-200 rounded-2xl text-sm focus:border-indigo-500 outline-none shadow-sm font-medium" />
                 </div>
                 <div className="flex-1 overflow-y-auto border border-slate-100 rounded-2xl bg-slate-50/50 p-2 space-y-1 max-h-60 custom-scrollbar">
-                  {(DIM_DICT[filterModalItem.name] || DIM_DICT['默认']).filter(v => v.includes(tempSearch)).map((val, idx) => {
+                  {(() => {
+                    const dynamicVals = dimFilterValues[filterModalItem.id];
+                    // Show spinner while loading in live mode
+                    if (useRealData && loadingDimValues && !dynamicVals) {
+                      return <div className="flex items-center justify-center gap-2 text-xs text-slate-400 p-8">
+                        <RefreshCw size={16} className="animate-spin text-indigo-400" />
+                        加载筛选值...
+                      </div>;
+                    }
+                    const sourceVals = (useRealData && dynamicVals && dynamicVals.length > 0)
+                      ? dynamicVals
+                      : [];
+                    if (!sourceVals || sourceVals.length === 0) return <div className="text-xs text-slate-400 p-4 text-center">无可用字典值</div>;
+                    return sourceVals.filter(v => v != null && String(v).includes(tempSearch)).map((val, idx) => {
                     const isChecked = tempValues.includes(val);
                     return (
                       <div key={idx} onClick={() => isChecked ? setTempValues(tempValues.filter(v=>v!==val)) : setTempValues([...tempValues, val])} className={`flex items-center gap-3 p-3 rounded-xl cursor-pointer transition-all ${isChecked ? 'bg-white shadow-md text-indigo-700 font-black scale-[1.01] border border-indigo-50' : 'hover:bg-white/60 text-slate-500'}`}>
@@ -1112,7 +1332,8 @@ const App = () => {
                         <span className="text-sm">{val}</span>
                       </div>
                     );
-                  })}
+                  });
+                })()}
                 </div>
               </div>
             </div>
@@ -1452,7 +1673,7 @@ const App = () => {
           columnOrder={columnOrder}
           filters={filters}
           hasGenerated={hasGenerated}
-          tableRows={tableRows}
+          tableRows={liveTableRows}
           allItemsMap={allItemsMap}
           onUpdateScenario={(v) => updateActiveSheet(s => ({...s, scenario: v}))}
           onUpdateDims={(v) => updateActiveSheet(s => ({...s, selectedDims: v}))}
@@ -1460,6 +1681,8 @@ const App = () => {
           onUpdateColumnOrder={(v) => updateActiveSheet(s => ({...s, columnOrder: v}))}
           onUpdateFilters={(v) => updateActiveSheet(s => ({...s, filters: v}))}
           onSetHasGenerated={(v) => updateActiveSheet(s => ({...s, hasGenerated: v}))}
+          onAutoGenerate={handleAutoGenerate}
+          onCreateSheet={handleAICreateSheet}
         />,
         portalContainerRef.current
       )}
@@ -1470,6 +1693,15 @@ const App = () => {
         .custom-scrollbar::-webkit-scrollbar-thumb { background: #e2e8f0; border-radius: 10px; }
         .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #cbd5e1; }
       `}} />
+
+      {/* Data Source Settings Modal */}
+      <DataSourceSettings
+        visible={showDataSourceSettings}
+        onClose={() => {
+          setShowDataSourceSettings(false);
+          setConfigRefreshKey(k => k + 1);  // re-check config after settings change
+        }}
+      />
 
     </div>
   );
